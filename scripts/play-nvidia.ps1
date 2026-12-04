@@ -309,6 +309,8 @@ foreach ($k in $moreSettings.Keys) {
     if ($k -eq 'DARNER_TEXTURE_ROOM_PERCENT') { $settings.Remove('DARNER_FRAMEGEN_ROOM_RESERVE') }
     if ($moreSettings[$k]) { $settings[$k] = $moreSettings[$k] } else { $settings.Remove($k) }
 }
+# This diagnostic branch keeps THIN off even if darner-settings.txt or -More asks for it.
+$settings.DARNER_THIN = '0'
 if ($env:DARNER_MENU_LANGUAGE) { $settings.DARNER_MENU_LANGUAGE = $env:DARNER_MENU_LANGUAGE }
 if ($PSBoundParameters.ContainsKey('PrecompileJobs')) { $settings.DARNER_PRELOAD_JOBS = [string]$PrecompileJobs }
 # Use the same choice in the preload child, which would otherwise read its own settings file.
