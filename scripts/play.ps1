@@ -29,7 +29,7 @@ $settings = @{
 if ($Safe) {
     $settings.DARNER_UNDER_WIDE = '0'; $settings.DARNER_LAND_ECHO = '0'
 } else {
-    $settings.DARNER_THIN = '1'; $settings.DARNER_JOIN_PARTS = '8'; $settings.DARNER_UPLOAD_AHEAD = '1'
+    $settings.DARNER_THIN = '0'; $settings.DARNER_JOIN_PARTS = '8'; $settings.DARNER_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.DARNER_BVH_BUILDER = '1' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
