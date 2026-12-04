@@ -71,66 +71,14 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `DARNER_HDR_CLAMP=0`, `DARNER_SAMPLED_MARKS=1` or `DARNER_DEFRAG=0` still
 /// were. The other switches the translator reads are in the key another way or
 /// change no translation: the tests check each of them.
-const KEYED: [&str; 59] = [
-    "DARNER_EXACT64",
-    "DARNER_HWRT_MIN_T",
-    "DARNER_VIEW_START_REMAINDER",
-    "DARNER_WAVE_WIDE",
-    "DARNER_WATER_VOLUME_PORTALS",
-    "DARNER_WAVE_DEEP_SKIPS",
-    "DARNER_WAVE_OWN_BITS",
-    "DARNER_WAVE_LOCAL",
-    "DARNER_LDS_WRITE_ONLY_OK",
-    "DARNER_LDS_LAST_RESORT",
-    "DARNER_LDS_ISOLATED_ADD",
-    "DARNER_WAVE_WIDE_FALLBACK",
-    "DARNER_WAVE_WIDE_FALLBACK_SKIP",
-    "DARNER_F16_NEAREST",
-    "DARNER_FILTER_3D",
-    "DARNER_HELPER_OWN",
-    "DARNER_FIRSTLANE_OWN",
-    "DARNER_FIRST_HALF",
-    "DARNER_STRICT_JOINS",
-    "DARNER_UNIFORM_LOADS",
-    "DARNER_MESH_OUTPUT_STRICT",
-    "DARNER_BVH_FENCES",
-    "DARNER_BVH_BOUNDS",
-    "DARNER_BVH_MISS",
-    "DARNER_SHADOW_RAYS_LIT",
-    "DARNER_NAN_SCRUB",
-    "DARNER_MEMORY_NEAR",
-    "DARNER_MESH_LINK",
-    "DARNER_QUAD_DIVERGENT",
-    "DARNER_THREAD_TICKET",
-    "DARNER_LDS_LOOP_ATOMICS",
-    "DARNER_LDS_BOUNDS",
-    "DARNER_LDS_BOUNDS_EXEMPT",
-    "DARNER_LDS_MESH_FREE",
-    "DARNER_RAW_HIGH",
-    "DARNER_LOOPS_WAVE",
-    "DARNER_LDS_FIRST_INIT",
-    "DARNER_LDS_INIT_HOIST",
-    "DARNER_HDR_CLAMP",
-    "DARNER_SAMPLED_MARKS",
-    "DARNER_DEFRAG",
-    "DARNER_SAFE_SINGLE_WAVE",
-    "DARNER_CODE_TABLE_AFTER",
-    "DARNER_WAVE_FOLDED",
-    "DARNER_WAVE_FOLDED_ONLY",
-    "DARNER_WAVE_FOLDED_SKIP",
-    "DARNER_WAVE_FOLDED_FIRST",
-    "DARNER_WAVE_PAIR",
-    "DARNER_WAVE_PAIR_NOT",
-    "DARNER_MINMAX_NONZERO",
-    "DARNER_MED3_CLAMP",
-    "DARNER_VMEM_ALIGN4",
-    "DARNER_LEGACY_MUL_FORMS",
-    "DARNER_GUARD_LIVENESS",
-    "DARNER_LDS_BATCH",
-    "DARNER_PAIR_FIRST",
-    "DARNER_LEGACY_FINITE",
-    "DARNER_MOVREL_WATERFALL",
-    "DARNER_LICM_CBUF",
+const KEYED: [&str; 6] = [
+    ""DARNER_FIRSTLANE_UNIFORM"",
+    ""DARNER_FOLD_MOVREL"",
+    ""DARNER_GUARD_FACTS"",
+    ""DARNER_MASK_RECIPES"",
+    ",
+    ",
+    "DARNER_VIEW_START_FAST",
 ];
 
 /// What identifies a translation beside its container: the translator
@@ -1168,6 +1116,19 @@ mod tests {
         let default = key_with(ME, &[SWITCH], &[]);
         let disabled = key_with(ME, &[SWITCH], &[(SWITCH, "0")]);
         assert_ne!(default, disabled);
+    }
+
+    #[test]
+    fn view_start_fast_changes_the_shader_cache_key() {
+        const ME: &str = "view_start_fast_changes_the_shader_cache_key";
+        const SWITCH: &str = "DARNER_VIEW_START_FAST";
+        if std::env::var_os(KEY_CHILD).is_some() {
+            println!("\ncache-key-of-child={}", blake3::Hash::from_bytes(build()));
+            return;
+        }
+        let default = key_with(ME, &[SWITCH], &[]);
+        let checked = key_with(ME, &[SWITCH], &[(SWITCH, "0")]);
+        assert_ne!(default, checked);
     }
 
     /// `darner play` sets `DARNER_BVH_MISS=1` in every run, and the menu's

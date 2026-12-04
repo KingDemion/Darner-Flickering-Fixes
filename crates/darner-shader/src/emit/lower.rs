@@ -19,7 +19,7 @@ use crate::io::{Attribute, Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, LaneExit, Recipe, Structured};
 
 #[path = "descriptor_data.rs"]
 mod descriptor_data;
@@ -441,6 +441,15 @@ struct Lower<'a> {
     block: Vec<Option<usize>>,
     cur: usize,
     bools: HashMap<(usize, Bool), V>,
+    /// `DARNER_MASK_RECIPES`: per lane boolean, the i1 operations it takes and whether its
+    /// recipe ([`Recipe`]) takes fewer than its decision nodes.
+    recipe_cost: HashMap<Bool, (usize, bool)>,
+    /// Those whose search the depth limit cut, with the depth it started at.
+    recipe_cost_cut: HashMap<Bool, (usize, bool, usize)>,
+    /// Per lane boolean: its node count and the variables it tests.
+    bool_shape: HashMap<Bool, (usize, std::rc::Rc<Vec<u32>>)>,
+    /// Recipes [`Self::boolean`] is inside of (bounded: native stack).
+    recipe_nest: usize,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
     phi_at: HashMap<Value, (usize, usize)>,
@@ -1824,6 +1833,10 @@ impl<'a> Lower<'a> {
             block: vec![None; p.blocks.len()],
             cur: 0,
             bools: HashMap::new(),
+            recipe_cost: HashMap::new(),
+            recipe_cost_cut: HashMap::new(),
+            bool_shape: HashMap::new(),
+            recipe_nest: 0,
             lane_bits: HashMap::new(),
             phi_at,
             mask_phis: HashMap::new(),
@@ -1903,6 +1916,11 @@ impl<'a> Lower<'a> {
                 Some((_, false, all)) if !LOCAL_WAVES.get() => {
                     lane_uniform(p, x.st, all, split_lds && super::group_sync() != 0, &lds_order.unstable)
                 }
+                // `DARNER_FIRSTLANE_UNIFORM`: without an exchange too (no loads, no LDS reads)
+                None if analysis::firstlane_uniform_on() => match all_lane_blocks(x.st) {
+                    Some(all) => lane_uniform(p, x.st, &all, false, &HashSet::new()),
+                    None => HashSet::new(),
+                },
                 _ => HashSet::new(),
             },
             own_bits: match &exchange {
@@ -4722,6 +4740,46 @@ impl<'a> Lower<'a> {
         if let Some(&v) = self.bools.get(&(at, b)) {
             return Ok(v);
         }
+        if crate::structure::mask_recipes()
+            && self.recipe_nest < 4 * crate::structure::RECIPE_DEPTH
+            && let Some(rc) = self.recipe_plan(b, at)
+        {
+            self.recipe_nest += 1;
+            let v = self.boolean_recipe(rc, at);
+            self.recipe_nest -= 1;
+            let v = v?;
+            self.bools.insert((at, b), v);
+            return Ok(v);
+        }
+        self.boolean_nodes(b, at)
+    }
+
+    /// [`Self::boolean`] by `b`'s recipe: one i1 operation over its operands.
+    fn boolean_recipe(&mut self, rc: Recipe, at: usize) -> Result<V, Why> {
+        Ok(match rc {
+            Recipe::And(x, y) | Recipe::Or(x, y) | Recipe::Xor(x, y) => {
+                let (x, y) = (self.boolean(x, at)?, self.boolean(y, at)?);
+                let op = match rc {
+                    Recipe::And(..) => Bin::And,
+                    Recipe::Or(..) => Bin::Or,
+                    _ => Bin::Xor,
+                };
+                self.s.m.bin(at, op, x, y)
+            }
+            Recipe::Not(x) => {
+                let x = self.boolean(x, at)?;
+                let t = self.s.m.bool(true);
+                self.s.m.bin(at, Bin::Xor, x, t)
+            }
+            Recipe::Ite(f, x, y) => {
+                let (f, x, y) = (self.boolean(f, at)?, self.boolean(x, at)?, self.boolean(y, at)?);
+                self.s.m.select(at, f, x, y)
+            }
+        })
+    }
+
+    /// [`Self::boolean`] by `b`'s decision nodes, one i1 operation each.
+    fn boolean_nodes(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
         let a = self.atom(atom, at)?;
         let m = &mut self.s.m;
@@ -4747,6 +4805,91 @@ impl<'a> Lower<'a> {
         };
         self.bools.insert((at, b), v);
         Ok(v)
+    }
+
+    fn bool_shape(&mut self, b: Bool) -> (usize, std::rc::Rc<Vec<u32>>) {
+        if let Some(s) = self.bool_shape.get(&b) {
+            return s.clone();
+        }
+        let (n, vars) = self.x.st.bools.shape(b);
+        let s = (n, std::rc::Rc::new(vars));
+        self.bool_shape.insert(b, s.clone());
+        s
+    }
+
+    /// The i1 operations `b` takes ([`Self::boolean`]), and whether by its recipe: where
+    /// the recipe's operands test no variable `b` does not (so each is made of values the
+    /// nodes would read) and take fewer operations than `b`'s nodes, one each.
+    fn recipe_cost(&mut self, b: Bool, depth: usize) -> (usize, bool) {
+        let (cost, by_recipe, _) = self.recipe_cost_cut(b, depth);
+        (cost, by_recipe)
+    }
+
+    /// `b`'s recipe, where [`Self::boolean`] at `at` makes `b` in fewer operations by it
+    /// than by its nodes: operands already made there cost nothing.
+    fn recipe_plan(&mut self, b: Bool, at: usize) -> Option<Recipe> {
+        let rc = self.x.st.bools.recipe(b)?;
+        if !self.recipe_fits(b, rc) {
+            return None;
+        }
+        let (nodes, _) = self.bool_shape(b);
+        let mut cost = 1usize;
+        for x in rc.operands() {
+            if !self.bools.contains_key(&(at, x)) {
+                cost += self.recipe_cost(x, 0).0;
+            }
+        }
+        (cost < nodes).then_some(rc)
+    }
+
+    /// Whether `rc`'s operands test no variable `b` does not.
+    fn recipe_fits(&mut self, b: Bool, rc: Recipe) -> bool {
+        let (_, vars) = self.bool_shape(b);
+        rc.operands().into_iter().all(|x| {
+            let (_, xv) = self.bool_shape(x);
+            xv.iter().all(|v| vars.binary_search(v).is_ok())
+        })
+    }
+
+    /// [`Self::recipe_cost`], and whether the depth limit cut the search (such a cost is
+    /// not remembered: asked again from nearer the top, the recipe may be followed).
+    fn recipe_cost_cut(&mut self, b: Bool, depth: usize) -> (usize, bool, bool) {
+        if b == Bool::TRUE || b == Bool::FALSE {
+            return (0, false, false);
+        }
+        if let Some(&(c, r)) = self.recipe_cost.get(&b) {
+            return (c, r, false);
+        }
+        // (one found from as near the top or nearer: as good, and the search stays linear)
+        if let Some(&(c, r, d)) = self.recipe_cost_cut.get(&b)
+            && d <= depth
+        {
+            return (c, r, true);
+        }
+        let (nodes, _) = self.bool_shape(b);
+        let mut best = (nodes, false);
+        let mut cut = false;
+        if let Some(rc) = self.x.st.bools.recipe(b) {
+            if depth >= crate::structure::RECIPE_DEPTH {
+                cut = true;
+            } else if self.recipe_fits(b, rc) {
+                let mut cost = 1usize;
+                for x in rc.operands() {
+                    let (c, _, xcut) = self.recipe_cost_cut(x, depth + 1);
+                    cost += c;
+                    cut |= xcut;
+                }
+                if cost < nodes {
+                    best = (cost, true);
+                }
+            }
+        }
+        if cut {
+            self.recipe_cost_cut.insert(b, (best.0, best.1, depth));
+        } else {
+            self.recipe_cost.insert(b, best);
+        }
+        (best.0, best.1, cut)
     }
 
     /// Intersects a tracked lane-mask boolean `on` with [`Self::partial_active`]
@@ -8145,6 +8288,11 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A table entry, declared a constant buffer or not: read only where
+        // the host's word says one is there ([`Lower::constant_slot_guard`]).
+        let only_constants = self.constant_slot_guard(src)?;
+        let at = self.begin_guarded(only_constants);
+        let c = self.cur;
         let h = self.handle(site, src, false, (13, 0x1_0000))?;
         let constant = match addr {
             V::Const(_)
@@ -8155,8 +8303,13 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let mut rows: HashMap<u32, V> = HashMap::new();
+        let mut read = Vec::with_capacity(count as usize);
         for k in 0..count {
             let x = match constant {
+                Some(base) if super::shader::cb_rows_bounded() && base.saturating_add(4 * k) >> 4 > 4095 => {
+                    // Past the 64 KB a constant buffer can have: 0, as `cbuffer_dword` gives.
+                    self.s.m.i32(0)
+                }
                 Some(base) => {
                     let byte = base + 4 * k;
                     let row = match rows.get(&(byte >> 4)) {
@@ -8183,6 +8336,11 @@ impl<'a> Lower<'a> {
                     self.cbuffer_dword(h, a)
                 }
             };
+            read.push(x);
+        }
+        let zero = self.s.m.i32(0);
+        let read: Vec<(V, V)> = read.into_iter().map(|x| (x, zero)).collect();
+        for (k, x) in self.end_guarded(at, &read).into_iter().enumerate() {
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
@@ -8303,10 +8461,30 @@ impl<'a> Lower<'a> {
     }
 
     /// The dword at a computed byte address of a constant buffer.
+    ///
+    /// Past the 4,096 rows (64 KB) a constant buffer can have, the row read
+    /// is row 0 and the dword 0 ([`super::shader::cb_rows_bounded`]): the
+    /// console gives 0 for a scalar buffer load out of its view (here only
+    /// past 64 KB, not past the view's own size). Row 0, not the last row:
+    /// NVIDIA's constant loads carry the view's size and stop the card
+    /// ("Invalid Constant Address LDC") on a row past it, and row 4095 is
+    /// past every view under 64 KB (RTX 4090, 2026-12-04, compute
+    /// be6ce5d849d51127 reading a 768-byte view at row 4095). Rows past a
+    /// view's real size below 64 KB stay unchecked (root views, and table
+    /// views read at a uniform address or without a start bias).
     fn cbuffer_dword(&mut self, h: V, a: V) -> V {
         let c = self.cur;
         let four = self.s.m.i32(4);
         let ri = self.s.m.bin(c, Bin::LShr, a, four);
+        let (ri, inside) = if super::shader::cb_rows_bounded() {
+            let last = self.s.m.i32(4095);
+            let inside = self.s.m.cmp(c, pred::IULE, ri, last);
+            let zero = self.s.m.i32(0);
+            let ri = self.s.m.select(c, inside, ri, zero);
+            (ri, Some(inside))
+        } else {
+            (ri, None)
+        };
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",
@@ -8325,6 +8503,10 @@ impl<'a> Lower<'a> {
             let jc = self.s.m.i32(j);
             let is = self.s.m.cmp(c, pred::EQ, comp, jc);
             x = self.s.m.select(c, is, e, x);
+        }
+        if let Some(inside) = inside {
+            let zero = self.s.m.i32(0);
+            x = self.s.m.select(c, inside, x, zero);
         }
         x
     }
@@ -8734,6 +8916,71 @@ impl<'a> Lower<'a> {
             .find(|u| u.user_data == rp.user_data)
             .map(|u| u.kind);
         (kind == Some(ResourceType::Uav)).then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
+    }
+
+    /// For a constant read through the descriptor `src` loaded from a table
+    /// entry, declared a constant buffer or not: whether the host's word
+    /// for the slot says a constant buffer view is there
+    /// ([`super::shader::VIEW_CONSTANT`]), the condition to read under. The
+    /// title may leave such an entry empty or put a buffer view there, and a
+    /// constant read through either stops NVIDIA cards; the console reads
+    /// any buffer descriptor. `None`: read as before (not a table entry, or
+    /// `DARNER_CBV_SLOT_GUARD=0`,
+    /// [`super::shader::cbv_slot_guard`]).
+    fn constant_slot_guard(&mut self, src: &Source) -> Result<Option<V>, Why> {
+        if !super::shader::cbv_slot_guard() {
+            return Ok(None);
+        }
+        // Every place it may be loaded from a table entry (a descriptor
+        // chosen by control flow or SCC among such too), at an entry the
+        // program computes too: the slot below is the one `handle` reads,
+        // `heap_index` taking the load's own registers.
+        // (Declared constant buffers too: the shader of the indirect mesh
+        // draws of 2026-12-03, translated with only undeclared entries
+        // guarded, came out the same.)
+        let leaves = src.leaves();
+        let tabled = |leaf: &&Source| {
+            let (Source::Loaded { load, .. } | Source::Fetched { load, .. }) = leaf else {
+                return false;
+            };
+            self.scalar
+                .get(load)
+                .is_some_and(|a| self.x.native.layout.get(a.param).is_some_and(|rp| rp.root == RootType::Table))
+        };
+        if leaves.is_empty() || !leaves.iter().all(tabled) {
+            return Ok(None);
+        }
+        let word = match src {
+            Source::Loaded { .. } => match self.slot_word(src, true)? {
+                Some(word) => word,
+                None => return Ok(None),
+            },
+            _ => {
+                // The heap index the read takes (as `handle` finds it), its
+                // word in the table.
+                let slot = match src {
+                    Source::Phi { block, args } => self.descriptor_phi(*block, args, false, 8),
+                    _ => self.lane_heap_index(src, false),
+                };
+                let Ok(slot) = slot else {
+                    return Ok(None);
+                };
+                let slot = if super::shader::view_start_remainder() {
+                    self.clamp_view_slot(slot)
+                } else {
+                    let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+                    let v = self.s.op(self.cur, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[slot, last]);
+                    self.s.m.tag(v, Tag::Clamp);
+                    v
+                };
+                self.load_slot_word(super::shader::SLOT_TABLE_STRIDES, slot)
+            }
+        };
+        let c = self.cur;
+        let bits = self.s.m.i32(super::shader::VIEW_INTEGER | super::shader::VIEW_SIGNED);
+        let kind = self.s.m.bin(c, Bin::And, word, bits);
+        let constant = self.s.m.i32(super::shader::VIEW_CONSTANT);
+        Ok(Some(self.s.m.cmp(c, pred::EQ, kind, constant)))
     }
 
     /// The used-resource entry a descriptor loaded from a table falls in.
@@ -10721,6 +10968,14 @@ impl<'a> Lower<'a> {
                     _ => true,
                 };
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+                // `DARNER_FIRSTLANE_UNIFORM=1`: every lane holds the first lane's value
+                if alike
+                    && matches!(v.src.first(), Some(Operand::Vector { .. }))
+                    && self.partial_active.is_none()
+                    && analysis::firstlane_uniform_on()
+                {
+                    return int(self, a);
+                }
                 // Alike in every lane the console runs: threads past a DispatchX count
                 // (`partial_active`) skipped the LDS and memory reads it is made of and hold
                 // another value, so the first lane is the first within the count.
@@ -13837,10 +14092,6 @@ impl<'a> Lower<'a> {
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
             let raw = self.constants_raw(site, src)?;
-            let h = match raw {
-                Some(h) => h,
-                None => self.handle(site, src, false, (13, 0x1_0000))?,
-            };
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -13849,21 +14100,47 @@ impl<'a> Lower<'a> {
                 }
                 None => off,
             };
+            // Lanes the instruction does not run for read row 0: their
+            // address register holds unrelated values, and the load runs
+            // for every lane here (only the write is guarded). A row past
+            // the view stops an NVIDIA card ([`Lower::cbuffer_dword`]).
+            let byte = match guard {
+                Some(g) if super::shader::cb_rows_bounded() => {
+                    let zero = self.s.m.i32(0);
+                    self.s.m.select(c, g, byte, zero)
+                }
+                _ => byte,
+            };
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
+            // (A table entry: read only where the host's word says a constant
+            // buffer view is there, [`Lower::constant_slot_guard`].)
+            let only_constants = match raw {
+                Some(_) => None,
+                None => self.constant_slot_guard(src)?,
+            };
+            let at = self.begin_guarded(only_constants);
+            let h = match raw {
+                Some(h) => h,
+                None => self.handle(site, src, false, (13, 0x1_0000))?,
+            };
+            let mut read = Vec::new();
             if let Some((bits, signed)) = narrow {
-                let x = self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at));
-                self.write(inst, Reg::V(reg), x, guard);
-                return Ok(());
+                read.push(self.load_subword(byte, bits, signed, |l, at| l.cbuffer_dword(h, at)));
+            } else {
+                let bounds = self.view_bounds(h, src);
+                for k in 0..count {
+                    let a = self.view_byte(bounds, byte, 4 * k, 4);
+                    read.push(match raw {
+                        Some(_) => self.raw_dwords(h, a, 1)[0],
+                        None => self.cbuffer_dword(h, a),
+                    });
+                }
             }
-            let bounds = self.view_bounds(h, src);
-            for k in 0..count {
-                let a = self.view_byte(bounds, byte, 4 * k, 4);
-                let x = match raw {
-                    Some(_) => self.raw_dwords(h, a, 1)[0],
-                    None => self.cbuffer_dword(h, a),
-                };
+            let zero = self.s.m.i32(0);
+            let read: Vec<(V, V)> = read.into_iter().map(|x| (x, zero)).collect();
+            for (k, x) in self.end_guarded(at, &read).into_iter().enumerate() {
                 self.write(inst, Reg::V(reg + k as u16), x, guard);
             }
             return Ok(());

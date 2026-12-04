@@ -45,6 +45,8 @@
 
 use std::collections::HashMap;
 
+mod guarded_facts;
+
 use super::{
     Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Tag, Term, Ty, TypeDef, V, for_each_operand, pred,
     successors,
@@ -88,7 +90,7 @@ pub const DEFAULT: u32 = ALL;
 
 /// `DARNER_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
 /// conditionally ([`Module::can_hoist`]): 1 (the default) constant buffer rows at constant
-/// indices, 2 also descriptor handles, 0 neither. On an RTX 2080 Ti (boat scene, 2026-12-02)
+/// indices, 2 also descriptor handles (not under `DARNER_CBV_SLOT_GUARD`), 0 neither. On an RTX 2080 Ti (boat scene, 2026-12-02)
 /// 1 took 2.8 ms of the card's frame: the lighting gathers' ray march read 125 rows each step.
 /// Keyed by the shader cache.
 fn licm_cbuf() -> u32 {
@@ -2458,15 +2460,19 @@ impl Module {
                     return true;
                 }
                 // `DARNER_LICM_CBUF` (1 by default): a constant buffer row at a constant index reads
-                // the same in every lane and cannot fault (the translation's rows lie inside the
-                // buffer it binds), so it may leave a loop from a block that runs conditionally.
-                // At 2, a descriptor handle too: making one reads nothing until it is used (the
-                // use stays where it was).
+                // the same in every lane, so it may leave a loop from a block that runs
+                // conditionally. Its handle stays where it was made: a table entry's inside the
+                // block that checks the slot's word (`DARNER_CBV_SLOT_GUARD`), since a constant
+                // read through a slot that holds no constant buffer view stops NVIDIA cards.
+                // At 2, a descriptor handle too (making one reads nothing until it is used), but
+                // only with that check off (`DARNER_CBV_SLOT_GUARD=0`): a row read could leave
+                // the block with its handle.
                 (licm_cbuf() >= 1
                     && name.starts_with("cbufferLoadLegacy")
                     && matches!(&self.insts[i as usize].op, Op::Call(_, args)
                         if args.get(2).is_some_and(|&ix| self.int_k(ix).is_some())))
                     || (licm_cbuf() >= 2
+                        && !crate::emit::shader::cbv_slot_guard()
                         && matches!(name, "createHandleFromHeap" | "createHandleFromBinding" | "annotateHandle"))
             }
             // A volatile load reads memory other lanes or groups write: never moved.
@@ -2738,7 +2744,15 @@ impl Module {
     /// select(g, _, old)` chains—including across narrowed nested guards
     /// `and(g, inner)`—so `simplify` cancels paired bitcasts and `DEAD` drops
     /// intermediate guarded selects.
+    ///
+    /// `DARNER_GUARD_FACTS` (on by default, `=0` off) runs the monotone form instead
+    /// (`opt/guarded_facts.rs`): this one's demand loses what a value's uses know
+    /// when the work list reaches a select as a false arm before it reaches it
+    /// unguarded (about 11k instructions of IrradianceCache_Shade folded).
     fn simplify_guarded_uses(&mut self) -> bool {
+        if guarded_facts::on() {
+            return self.simplify_guarded_uses_facts();
+        }
         const MAX_CONJ: usize = 8;
 
         /// Small sorted, deduplicated set of `i1` `V::Inst` atoms known to be `true`.
@@ -8025,6 +8039,41 @@ mod tests {
             .collect();
         assert_eq!(selects.len(), 2, "nested selects should collapse via known And/Or");
         m.write();
+    }
+
+    /// `DARNER_GUARD_FACTS=1`: a select first reached as another select's false arm and then
+    /// read unguarded keeps its true arm's guard (the old demand joined the two to "nothing
+    /// known", so `inner` stayed); with the switch off the old result is kept.
+    fn guard_facts_case(on: bool) -> usize {
+        guarded_facts::TEST_ON.set(Some(on));
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let (z, k1, k2, k3, k4, k5, k6, k7) =
+            (m.i32(0), m.i32(1), m.i32(2), m.i32(3), m.i32(4), m.i32(5), m.i32(6), m.i32(7));
+        let r0 = m.call(b, reads, vec![z, k1]);
+        let r1 = m.call(b, reads, vec![z, k2]);
+        let a = m.call(b, reads, vec![z, k3]);
+        let oa = m.call(b, reads, vec![z, k4]);
+        let old = m.call(b, reads, vec![z, k5]);
+        let y = m.call(b, reads, vec![z, k6]);
+        let g0 = m.cmp(b, pred::NE, r0, z);
+        let g1 = m.cmp(b, pred::NE, r1, z);
+        let inner = m.select(b, g0, a, oa);
+        let x = m.bin(b, Bin::Add, inner, k7);
+        let s0 = m.select(b, g0, x, old);
+        let s1 = m.select(b, g1, y, s0);
+        m.call(b, writes, vec![s0, z]);
+        m.call(b, writes, vec![s1, k1]);
+        m.terminate(b, Term::Ret);
+        m.optimise(FOLD | REUSE | DEAD);
+        guarded_facts::TEST_ON.set(None);
+        m.write();
+        m.blocks[b].body.iter().filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..))).count()
+    }
+
+    #[test]
+    fn guard_facts_keep_true_arm_guard_after_false_arm_use() {
+        assert_eq!(guard_facts_case(false), 3, "old demand: the inner select stays");
+        assert_eq!(guard_facts_case(true), 2, "monotone demand: the inner select goes");
     }
 
     #[test]
