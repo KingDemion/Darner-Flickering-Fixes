@@ -66,7 +66,7 @@ const EXACT64_RT: &str = "1";
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
-    ("DARNER_THIN", "1"),
+    ("DARNER_THIN", "0"),
     ("DARNER_JOIN_PARTS", "8"),
     ("DARNER_RELAY", "2"),
     ("DARNER_RELAY_COPY", "1"),
