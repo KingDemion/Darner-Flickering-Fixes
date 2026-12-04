@@ -136,7 +136,7 @@ $settings = @{
     # Left off: DARNER_RELAY=2, as fast as off on an RTX 5070 Ti (26.9 against 27.4 fps, the first cutscene's diner
     # and the prologue's cell, release, every pipeline warmed) with more frames over 50 ms, and the switch
     # fxceless/victory-fork #89 found characters' skin missing with on an RTX 5070 Laptop.
-    DARNER_THIN = '1'; DARNER_JOIN_PARTS = '8'; DARNER_RELAY_COPY = '1'; DARNER_WIDE_BACK = '1'
+    DARNER_THIN = '0'; DARNER_JOIN_PARTS = '8'; DARNER_RELAY_COPY = '1'; DARNER_WIDE_BACK = '1'
     DARNER_CARD_REHASH_RUNS = '1'; DARNER_JOIN_COPIES = '1'; DARNER_CARD_STEPS = '2'
     # Not DARNER_CARD_AWAKE (a compute job kept running between submissions): slower in the game, 17.4 fps against
     # 19.0 on an RTX 4070 Ti SUPER, and it held a menu back (#771). -More @{DARNER_CARD_AWAKE='1'} turns it on.
